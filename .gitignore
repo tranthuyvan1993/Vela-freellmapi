@@ -13,6 +13,10 @@ server/data/
 .encryption-key
 .env
 .env.local
+/.freellm/
+/.local-run/
+**/__pycache__/
+*.pyc
 /tunnel-client.yaml
 .DS_Store
 

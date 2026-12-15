@@ -1,0 +1,51 @@
+name: Team installers
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, team-starter]
+    paths:
+      - 'scripts/team/**'
+      - 'scripts/freellm.mjs'
+      - 'scripts/setup-team.mjs'
+      - 'setup-*'
+      - 'package*.json'
+      - '.github/workflows/team-installers.yml'
+  pull_request:
+    paths:
+      - 'scripts/team/**'
+      - 'scripts/freellm.mjs'
+      - 'scripts/setup-team.mjs'
+      - 'setup-*'
+      - 'package*.json'
+      - '.github/workflows/team-installers.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+          cache: 'npm'
+      - name: Install without touching runner profile or Claude account (macOS)
+        if: runner.os == 'macOS'
+        run: bash setup-macos.command --skip-claude --no-register --no-open --no-start
+      - name: Parse and run Windows installer
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./setup-windows.ps1 -SkipClaude -NoRegister -NoOpen -NoStart
+      - name: Test launcher and configuration
+        run: npm run test:team
+      - name: Fresh gateway auto-start and reuse (no inference)
+        env:
+          FREELLM_SMOKE_DISPOSABLE: '1'
+        run: node scripts/team/smoke.mjs

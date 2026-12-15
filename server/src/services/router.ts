@@ -9,6 +9,8 @@ import {
   canUseTokens,
   isOnCooldown,
   getCooldownSource,
+  getCooldownReason,
+  getActiveCooldownsForKeys,
   canUseProvider,
   canUseProviderMinute,
   canUseProviderTokens,
@@ -50,6 +52,7 @@ import { getKeyQuotaHeadroom, inferQuotaPoolKey } from './provider-quota.js';
 import type { BaseProvider } from '../providers/base.js';
 import type { Platform } from '@freellmapi/shared/types.js';
 import type { Db } from '../db/types.js';
+import { cooldownFailure } from '../lib/cooldown-reason.js';
 
 class RouteError extends Error {
   status: number;
@@ -1823,7 +1826,8 @@ function selectKeyForModel(entry: ChainRow, estimatedTokens: number, skipKeys?: 
       // Preserve this reason in zero-attempt routing diagnostics so DSH can
       // show actionable instructions even after the initial 402 was benched.
       const checkin = entry.platform === 'apinex' && getCooldownSource(entry.platform, entry.model_id, key.id) === 'checkin';
-      note(checkin ? 'checkin-required' : 'cooldown');
+      const reason = getCooldownReason(entry.platform, entry.model_id, key.id);
+      note(checkin ? 'checkin-required' : reason === 'rate_limit' ? 'cooldown' : `cooldown-${reason}`);
       continue;
     }
     if (!canUseProvider(entry.platform, key.id)) { note('provider-daily-cap'); continue; }
@@ -2161,12 +2165,18 @@ export function diagnosePinnedModelUnavailable(
     keyIds: eligibleKeyIds,
   });
   if (paused.pausedKeyCount > 0) {
+    const reasons = [...getActiveCooldownsForKeys(eligibleKeyIds, now).values()].flat()
+      .filter(c => c.platform === entry.platform && c.modelId === entry.model_id)
+      .map(c => c.reason);
+    const failure = reasons.some(reason => reason !== 'rate_limit')
+      ? cooldownFailure(reasons, paused.soonestResumeAtMs ?? undefined, now)
+      : null;
     return {
       reason: 'paused',
       pausedKeyCount: paused.pausedKeyCount,
       ...(paused.soonestResumeAtMs != null ? { retryAtMs: paused.soonestResumeAtMs } : {}),
       allReturnSameMinute: paused.allReturnSameMinute,
-      error: formatPausedKeysMessage(paused.pausedKeyCount, paused.soonestResumeAtMs, {
+      error: failure?.message ?? formatPausedKeysMessage(paused.pausedKeyCount, paused.soonestResumeAtMs, {
         now,
         allReturnSameMinute: paused.allReturnSameMinute,
       }),

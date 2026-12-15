@@ -1,4 +1,5 @@
 import type { Db } from '../types.js';
+import * as cooldownFailureReason from '../migrations/20261215_000001_cooldown_failure_reason.js';
 import * as legacyBaseline from '../migrations/20260101_000000_legacy_baseline.js';
 import * as customProviderModalities from '../migrations/20260627_000001_custom_provider_modalities.js';
 import * as catalogModelState from '../migrations/20260627_000002_catalog_model_state.js';
@@ -200,4 +201,5 @@ export const DEFAULT_MIGRATIONS: readonly DefaultMigration[] = [
   { filename: CHAIN_KEYWORD_RULES_FILENAME, module: chainKeywordRules },
   { filename: MODEL_EGRESS_FILENAME, module: modelEgress },
   { filename: PLAYGROUND_ATTACHMENTS_FILENAME, module: playgroundAttachments },
+  { filename: '20261215_000001_cooldown_failure_reason.ts', module: cooldownFailureReason },
 ];

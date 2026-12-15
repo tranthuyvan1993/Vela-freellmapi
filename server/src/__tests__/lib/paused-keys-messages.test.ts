@@ -3,7 +3,9 @@ import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { initDb, getDb, getUnifiedApiKey } from '../../db/index.js';
 import { encrypt } from '../../lib/crypto.js';
-import { clearAllCooldowns, getPausedKeysSummary, setCooldown } from '../../services/ratelimit.js';
+import { clearAllCooldowns, getPausedKeysSummary, setCooldown, getActiveCooldownsForKeys, getCooldownReason } from '../../services/ratelimit.js';
+import type { CooldownReason } from '../../lib/cooldown-reason.js';
+import type { RouteResult } from '../../services/router.js';
 import {
   formatRelativeReturnTime,
   formatPausedKeysMessage,
@@ -12,6 +14,10 @@ import {
 import {
   exhaustedRetryError,
   routingExhaustionBody,
+  recordRetryableFailure,
+  applyCooldownForError,
+  newFallbackState,
+  classifyAttemptError,
   type AttemptErrorClass,
   type AttemptRecord,
 } from '../../lib/fallback-loop.js';
@@ -110,10 +116,10 @@ describe('paused keys exhaustion across OpenAI, Anthropic, Responses, and model 
     );
   }
 
-  function pauseAllModelsForPlatform(platform: string, keyId: number, durationMs: number) {
+  function pauseAllModelsForPlatform(platform: string, keyId: number, durationMs: number, reason: CooldownReason = 'rate_limit') {
     const models = getDb().prepare('SELECT model_id FROM models WHERE platform = ? AND enabled = 1').all(platform) as { model_id: string }[];
     for (const m of models) {
-      setCooldown(platform, m.model_id, keyId, durationMs);
+      setCooldown(platform, m.model_id, keyId, durationMs, 'heuristic', reason);
     }
     return models.length;
   }
@@ -300,5 +306,95 @@ describe('paused keys exhaustion across OpenAI, Anthropic, Responses, and model 
     expect(paused.retryAtMs).toBeGreaterThan(Date.now());
     expect(paused.error).toContain('1 key is paused by provider free limits');
     expect(paused.error).toContain('in about 6 minutes');
+  });
+
+  it('persists a DNS failure across the platform and returns 503 on the next request on all chat protocols', async () => {
+    const keyId = insertKey('groq', 'DNS regression');
+    const model = getDb().prepare("SELECT id, model_id FROM models WHERE platform = 'groq' AND enabled = 1 LIMIT 1").get() as { id: number; model_id: string };
+    const error = new Error('fetch failed', { cause: Object.assign(new Error('getaddrinfo ENOTFOUND api.groq.com'), { code: 'ENOTFOUND' }) });
+    const route: RouteResult = {
+      provider: {} as any, modelId: model.model_id, modelDbId: model.id,
+      apiKey: 'fake', keyId, platform: 'groq', displayName: 'Groq test', rpdLimit: 1000, tpdLimit: 200000,
+    };
+    recordRetryableFailure(route, error, newFallbackState());
+    const cooldowns = getActiveCooldownsForKeys([keyId]).get(keyId)!;
+    expect(cooldowns.length).toBeGreaterThan(1);
+    expect(cooldowns.every(c => c.reason === 'network')).toBe(true);
+    expect(classifyAttemptError(error)).toBe('network_error');
+    const first = exhaustedRetryError(error, 20, { attempts: record(['network_error']) });
+    expect(first.status).toBe(503);
+    expect(first.code).toBe('upstream_network_error');
+
+    for (const path of ['/v1/chat/completions', '/v1/messages', '/v1/responses']) {
+      const res = await request(app, 'POST', path, {
+        headers: { Authorization: `Bearer ${unifiedKey}`, 'x-api-key': unifiedKey, 'anthropic-version': '2023-06-01' },
+        body: path.endsWith('responses')
+          ? { model: 'auto', input: 'hello', max_output_tokens: 64 }
+          : { model: 'auto', messages: [{ role: 'user', content: 'hello' }], max_tokens: 64 },
+      });
+      expect(res.status, path).toBe(503);
+      expect(res.body.error.code, path).toBe('upstream_network_error');
+      expect(res.body.error.message).toContain('network/DNS');
+      expect(res.body.error.message).not.toContain('free limits');
+      expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(0);
+    }
+    expect(diagnosePinnedModelUnavailable(model.id).error).toContain('network/DNS');
+  });
+
+  it('distinguishes invalid model tool calls from quota on the failing attempt and the next request', async () => {
+    const error = new Error("in-band provider error: Tool call validation failed: attempted to call tool 'read' which was not in request.tools");
+    expect(classifyAttemptError(error)).toBe('invalid_tool_arguments');
+    const first = exhaustedRetryError(error, 20, { attempts: record(['invalid_tool_arguments']) });
+    expect(first.status).toBe(502);
+    expect(first.code).toBe('tool_call_failed');
+    const keyId = insertKey('groq', 'Tools regression');
+    const model = getDb().prepare("SELECT id, model_id FROM models WHERE platform = 'groq' AND enabled = 1 LIMIT 1").get() as { id: number; model_id: string };
+    applyCooldownForError({
+      provider: {} as any, modelId: model.model_id, modelDbId: model.id,
+      apiKey: 'fake', keyId, platform: 'groq', displayName: 'Groq test', rpdLimit: 1000, tpdLimit: 200000,
+    }, error, new Set());
+    expect(getCooldownReason('groq', model.model_id, keyId)).toBe('tool_call');
+    pauseAllModelsForPlatform('groq', keyId, 90000, 'tool_call');
+    const res = await request(app, 'POST', '/v1/messages', {
+      headers: { 'x-api-key': unifiedKey, 'anthropic-version': '2023-06-01' },
+      body: { model: 'auto', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
+    });
+    expect(res.status).toBe(502);
+    expect(res.body.error.code).toBe('tool_call_failed');
+    expect(res.body.error.message).toContain('tool names and argument schemas');
+    expect(res.body.error.message).not.toContain('free limits');
+  });
+
+  it('does not turn a pinned rate limit into a network failure from another provider', async () => {
+    const keyId = insertKey('groq', 'Quota only');
+    pauseAllModelsForPlatform('groq', keyId, 90000);
+    const otherKey = insertKey('google', 'Other network');
+    pauseAllModelsForPlatform('google', otherKey, 90000, 'network');
+    const model = getDb().prepare("SELECT model_id FROM models WHERE platform = 'groq' AND enabled = 1 LIMIT 1").get() as { model_id: string };
+    const res = await request(app, 'POST', '/v1/chat/completions', {
+      headers: { Authorization: `Bearer ${unifiedKey}` },
+      body: { model: `groq:${model.model_id}`, messages: [{ role: 'user', content: 'hi' }] },
+    });
+    expect(res.status).toBe(429);
+    expect(res.body.error.code).toBe('rate_limit_exceeded');
+    expect(res.body.error.pausedKeyCount).toBe(1);
+  });
+
+  it('keeps authoritative quota provenance and reason when a heuristic network bench tries to overwrite it', () => {
+    const keyId = insertKey('groq', 'Preserve quota');
+    setCooldown('groq', 'test', keyId, 60000, 'authoritative', 'rate_limit');
+    setCooldown('groq', 'test', keyId, 90000, 'heuristic', 'network');
+    expect(getCooldownReason('groq', 'test', keyId)).toBe('rate_limit');
+  });
+
+  it('reports mixed causes and legacy unknown causes without inventing free-tier exhaustion', () => {
+    const mixed = routingExhaustionBody({ diagnostics: ['groq/m: 2 key(s) — cooldown-network:1, cooldown:1'] });
+    expect(mixed.status).toBe(503);
+    expect(mixed.message).toContain('network/DNS');
+    expect(mixed.message).toContain('Some routes also reached rate or quota limits');
+    const unknown = routingExhaustionBody({ diagnostics: ['groq/m: 1 key(s) — cooldown-unknown:1'] });
+    expect(unknown.status).toBe(503);
+    expect(unknown.message).toContain('cause was not recorded');
+    expect(unknown.message).not.toContain('free limits');
   });
 });
