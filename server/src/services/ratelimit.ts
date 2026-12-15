@@ -4,6 +4,7 @@ import { getDb, getSetting, setSetting } from '../db/index.js';
 import { isLoopbackOrPrivateUrl } from '../lib/url-guard.js';
 import { parseModelScope, scopeAllows } from '../lib/model-scope.js';
 import { providerTimeoutMs } from '../lib/provider-timeout.js';
+import type { CooldownReason } from '../lib/cooldown-reason.js';
 
 interface Window {
   timestamps: number[];
@@ -1261,6 +1262,7 @@ function persistCooldown(
   expiresAtMs: number,
   source: CooldownSource,
   setAtMs: number,
+  reason: CooldownReason,
 ): boolean | undefined {
   // Same shape as the check-in guard. An expired row is free to replace. An
   // unexpired row is replaced only when the new bench is at least as long, and
@@ -1269,12 +1271,13 @@ function persistCooldown(
   // row (and the check-in path, which has its own statement) still insert.
   return withDb(db => {
     const result = db.prepare(`
-      INSERT INTO rate_limit_cooldowns (platform, model_id, key_id, expires_at_ms, source, set_at_ms)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO rate_limit_cooldowns (platform, model_id, key_id, expires_at_ms, source, set_at_ms, reason)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(platform, model_id, key_id) DO UPDATE SET
         expires_at_ms = excluded.expires_at_ms,
         source = excluded.source,
-        set_at_ms = excluded.set_at_ms
+        set_at_ms = excluded.set_at_ms,
+        reason = excluded.reason
       WHERE rate_limit_cooldowns.expires_at_ms <= excluded.set_at_ms
          OR (
            excluded.expires_at_ms >= rate_limit_cooldowns.expires_at_ms
@@ -1283,7 +1286,7 @@ function persistCooldown(
              OR rate_limit_cooldowns.source IN ('heuristic', 'checkin')
            )
          )
-    `).run(platform, modelId, keyId, expiresAtMs, source, setAtMs);
+    `).run(platform, modelId, keyId, expiresAtMs, source, setAtMs, reason);
     return Number(result.changes ?? 0) > 0;
   });
 }
@@ -1328,6 +1331,7 @@ export function setCooldown(
   keyId: number,
   durationMs = 60_000,
   source: CooldownSource = 'heuristic',
+  reason: CooldownReason = 'rate_limit',
 ) {
   const key = `${platform}:${modelId}:${keyId}:cooldown`;
   const now = Date.now();
@@ -1345,15 +1349,16 @@ export function setCooldown(
       `).get(platform, modelId, keyId);
       if (!stored && (cooldowns.get(key) ?? 0) > now) return false;
       const result = db.prepare(`
-        INSERT INTO rate_limit_cooldowns (platform, model_id, key_id, expires_at_ms, source, set_at_ms)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO rate_limit_cooldowns (platform, model_id, key_id, expires_at_ms, source, set_at_ms, reason)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(platform, model_id, key_id) DO UPDATE SET
           expires_at_ms = excluded.expires_at_ms,
           source = excluded.source,
-          set_at_ms = excluded.set_at_ms
+          set_at_ms = excluded.set_at_ms,
+          reason = excluded.reason
         WHERE rate_limit_cooldowns.expires_at_ms <= excluded.set_at_ms
            OR rate_limit_cooldowns.source IN ('heuristic', 'checkin')
-      `).run(platform, modelId, keyId, expiresAtMs, source, now);
+      `).run(platform, modelId, keyId, expiresAtMs, source, now, reason);
       return Number(result.changes ?? 0) > 0;
     })());
     if (written) cooldowns.set(key, expiresAtMs);
@@ -1364,7 +1369,7 @@ export function setCooldown(
   // the row accepted the write. If the database is down, keep any longer
   // in-memory hold and do not let a heuristic relabel it; a fresh bench with
   // nothing held still lands in memory so routing backs off without the row.
-  const written = persistCooldown(platform, modelId, keyId, expiresAtMs, source, now);
+  const written = persistCooldown(platform, modelId, keyId, expiresAtMs, source, now, reason);
   if (written) {
     cooldowns.set(key, expiresAtMs);
     return;
@@ -1411,12 +1416,23 @@ export function getCooldownSource(platform: string, modelId: string, keyId: numb
 }
 
 export interface ActiveCooldown {
+  reason: CooldownReason;
   source: CooldownSource;
   platform: string;
   modelId: string;
   keyId: number;
   expiresAtMs: number;
   remainingMs: number;
+}
+
+export function getCooldownReason(platform: string, modelId: string, keyId: number): CooldownReason {
+  return withDb(db => {
+    const row = db.prepare(`
+      SELECT reason FROM rate_limit_cooldowns
+       WHERE platform = ? AND model_id = ? AND key_id = ? AND expires_at_ms > ?
+    `).get(platform, modelId, keyId, Date.now()) as { reason: CooldownReason } | undefined;
+    return row?.reason;
+  }) ?? 'unknown';
 }
 
 /**
@@ -1437,16 +1453,17 @@ export function getActiveCooldownsForKeys(
 
   const placeholders = unique.map(() => '?').join(', ');
   const rows = withDb(db => db.prepare(`
-    SELECT platform, model_id, key_id, expires_at_ms, source
+    SELECT platform, model_id, key_id, expires_at_ms, source, reason
       FROM rate_limit_cooldowns
      WHERE expires_at_ms > ?
        AND key_id IN (${placeholders})
      ORDER BY expires_at_ms ASC
-  `).all(now, ...unique) as { platform: string; model_id: string; key_id: number; expires_at_ms: number; source: CooldownSource }[]) ?? [];
+  `).all(now, ...unique) as { platform: string; model_id: string; key_id: number; expires_at_ms: number; source: CooldownSource; reason: CooldownReason }[]) ?? [];
 
   for (const row of rows) {
     const list = grouped.get(row.key_id) ?? [];
     list.push({
+      reason: row.reason,
       source: row.source,
       platform: row.platform,
       modelId: row.model_id,
@@ -1624,7 +1641,7 @@ export interface PausedKeysSummary {
  */
 export function getPausedKeysSummary(
   now = Date.now(),
-  filter?: { platform?: string; modelId?: string; keyIds?: readonly number[] },
+  filter?: { platform?: string; modelId?: string; keyIds?: readonly number[]; reason?: CooldownReason },
 ): PausedKeysSummary {
   const keyIds = filter?.keyIds
     ? [...new Set(filter.keyIds.filter(id => Number.isInteger(id)))]
@@ -1640,6 +1657,10 @@ export function getPausedKeysSummary(
       "(k.id IS NULL OR (k.enabled = 1 AND k.status IN ('healthy', 'unknown')))",
     ];
     const params: unknown[] = [now];
+    if (filter?.reason) {
+      clauses.push('c.reason = ?');
+      params.push(filter.reason);
+    }
     if (filter?.platform) {
       clauses.push('c.platform = ?');
       params.push(filter.platform);

@@ -1,3 +1,4 @@
+import { cooldownReasonForError, cooldownFailure, type CooldownReason } from './cooldown-reason.js';
 import { nextMonthResetAt } from '../services/key-budget.js';
 import { benchCloudflareAccount } from '../services/cloudflare-daily-quota.js';
 // One shared provider retry/fallback loop for every OpenAI-, Responses- and
@@ -114,7 +115,7 @@ const modelFailureTimestamps = new Map<number, number[]>(); // model_db_id → t
  *  holds ≥ MODEL_FAILURE_THRESHOLD failures, bench the model on EVERY key that
  *  can route to it so the model sinks out of routing until upstream heals, then
  *  reset the counter (one bench per streak). */
-function noteModelFailure(route: RouteResult, now: number): void {
+function noteModelFailure(route: RouteResult, now: number, reason: CooldownReason): void {
   const window = (modelFailureTimestamps.get(route.modelDbId) ?? [])
     .filter(t => now - t < MODEL_FAILURE_WINDOW_MS);
   window.push(now);
@@ -133,7 +134,7 @@ function noteModelFailure(route: RouteResult, now: number): void {
     const current = active.get(keyId)
       ?.find(c => c.platform === route.platform && c.modelId === route.modelId);
     if (current && current.expiresAtMs >= benchUntil) continue;
-    setCooldown(route.platform, route.modelId, keyId, MODEL_FAILURE_COOLDOWN_MS, 'heuristic');
+    setCooldown(route.platform, route.modelId, keyId, MODEL_FAILURE_COOLDOWN_MS, 'heuristic', reason);
   }
   modelFailureTimestamps.delete(route.modelDbId);
 }
@@ -159,6 +160,7 @@ function benchKeyAcrossPlatform(
   source: CooldownSource,
   skipKeys: Set<string>,
   reason: string,
+  failureReason: CooldownReason = 'rate_limit',
 ): void {
   let modelIds: string[] = [];
   try {
@@ -172,7 +174,7 @@ function benchKeyAcrossPlatform(
   let benched = 0;
   for (const modelId of modelIds) {
     if (modelId === route.modelId) continue;
-    setCooldown(route.platform, modelId, route.keyId, durationMs, source);
+    setCooldown(route.platform, modelId, route.keyId, durationMs, source, failureReason);
     skipKeys.add(`${route.platform}:${modelId}:${route.keyId}`);
     benched++;
   }
@@ -198,7 +200,7 @@ function shouldBenchPaymentRequiredAcrossPlatform(route: RouteResult, err: any):
  */
 export function applyCooldownForError(route: RouteResult, err: any, skipKeys: Set<string>): CooldownDecision {
   const decision = cooldownDecisionForError(route, err);
-  setCooldown(route.platform, route.modelId, route.keyId, decision.durationMs, decision.source);
+  setCooldown(route.platform, route.modelId, route.keyId, decision.durationMs, decision.source, cooldownReasonForError(err));
   // Workers AI's daily neurons pool is per ACCOUNT: bench every model on every
   // token of the same account with this route's own duration and provenance.
   if (route.platform === 'cloudflare') benchCloudflareAccount(route.apiKey, err, decision.durationMs, decision.source);
@@ -727,7 +729,7 @@ export function recordRetryableFailure(route: RouteResult, err: any, state: Fall
     const streak = (truncationStreaks.get(tk) ?? 0) + 1;
     if (streak >= TRUNCATION_STREAK_LIMIT) {
       truncationStreaks.delete(tk);
-      setCooldown(route.platform, route.modelId, route.keyId, TRUNCATION_BENCH_MS, 'heuristic');
+      setCooldown(route.platform, route.modelId, route.keyId, TRUNCATION_BENCH_MS, 'heuristic', cooldownReasonForError(err));
       console.warn(`[FallbackLoop] ${route.platform} ${route.modelId} key ${route.keyId}: ${streak} consecutive truncated streams — benching the route for ${Math.round(TRUNCATION_BENCH_MS / 1000)}s`);
     } else {
       truncationStreaks.set(tk, streak);
@@ -743,7 +745,7 @@ export function recordRetryableFailure(route: RouteResult, err: any, state: Fall
   // after a few distinct requests the router tries that model last for tool
   // requests (lib/tool-capability.ts). Only the final classification counts:
   // context-too-large, model-not-found and degraded 400s are other problems.
-  if (state.wantsTools === true && classifyAttemptError(err) === 'provider_bad_request') {
+  if (state.wantsTools === true && ['provider_bad_request', 'invalid_tool_arguments'].includes(classifyAttemptError(err))) {
     const tk = toolCapabilityKey(route.platform, route.modelId, route.endpointScope);
     const seen = (state.toolRejects ??= new Set<string>());
     if (!seen.has(tk)) {
@@ -774,7 +776,7 @@ export function recordRetryableFailure(route: RouteResult, err: any, state: Fall
     // Custom relays are exempt like the platform skip above (#2023): every
     // relay shares the platform id 'custom', so this would bench other hosts.
     benchKeyAcrossPlatform(route, decision.durationMs, decision.source, state.skipKeys,
-      `could not connect (${summarizeAttemptError(err?.message) || 'network error'})`);
+      `could not connect (${summarizeAttemptError(err?.message) || 'network error'})`, 'network');
   }
   // #1347 (PR 1): a provider-moment failure (429 / 5xx / timeout / transport)
   // is the provider's bad minute, not model evidence. When attribution is
@@ -793,7 +795,7 @@ export function recordRetryableFailure(route: RouteResult, err: any, state: Fall
     // Model-level failure benching: a model failing across keys (or repeatedly
     // on one key) must sink out of routing instead of being re-picked every
     // request.
-    noteModelFailure(route, now);
+    noteModelFailure(route, now, cooldownReasonForError(err));
   }
   // Model-level penalty only when no sibling key can still serve (#454).
   if (!notModelEvidence && !hasOtherUsableKey(route.modelDbId, route.keyId, state.skipKeys)) {
@@ -845,7 +847,7 @@ function triggerKeyRevalidation(platform: string, keyId: number): void {
  */
 export function recordAuthFailure(route: RouteResult, state: FallbackState): void {
   state.skipKeys.add(`${route.platform}:${route.modelId}:${route.keyId}`);
-  setCooldown(route.platform, route.modelId, route.keyId, AUTH_FAILURE_COOLDOWN_MS);
+  setCooldown(route.platform, route.modelId, route.keyId, AUTH_FAILURE_COOLDOWN_MS, 'heuristic', 'upstream');
   triggerKeyRevalidation(route.platform, route.keyId);
 }
 
@@ -902,6 +904,7 @@ export type AttemptErrorClass =
   | 'format_ignored'
   | 'invalid_tool_arguments'
   | 'timeout'
+  | 'network_error'
   | 'rate_limited'
   | 'upstream_error'
   | 'error';
@@ -935,6 +938,9 @@ export function classifyAttemptError(err: any): AttemptErrorClass {
   // POST (login page / WAF / wrong base path), not a shape rejection of the
   // payload — the trail must name it as such instead of a bare 'error'.
   if (isMethodNotAllowedError(err)) return 'method_not_allowed';
+  const reason = cooldownReasonForError(err);
+  if (reason === 'tool_call') return 'invalid_tool_arguments';
+  if (reason === 'network' && !isTimeoutErrorText(err?.message)) return 'network_error';
   if (isProviderBadRequestError(err)) return 'provider_bad_request';
   const msg = (err?.message ?? '').toLowerCase();
   if (msg.includes('empty completion')) return 'empty_completion';
@@ -1244,6 +1250,18 @@ export function exhaustedRetryError(lastError: any, maxRetries?: number, ctx?: E
     };
   }
 
+  const failureReasons: CooldownReason[] = everyAttempt(new Set<AttemptErrorClass>(['network_error', 'timeout']))
+    ? ['network']
+    : everyAttempt('invalid_tool_arguments') ? ['tool_call'] : [];
+  if (attempts.length === 0) {
+    const reason = cooldownReasonForError(lastError);
+    if (reason === 'network' || reason === 'tool_call') failureReasons.push(reason);
+  }
+  if (failureReasons.length > 0) {
+    const body = cooldownFailure(failureReasons, getSoonestCooldownExpiry() ?? undefined);
+    return { ...body, message: `${body.message}${budgetNote}${trail} Last error: ${safeLastError}` };
+  }
+
   // A chain that died on a DEGRADED-function 400 (NVIDIA NIM, #522) is a
   // provider-capacity outage, not a bad request: render 503 so clients retry
   // later instead of "fixing" a request that was never broken.
@@ -1315,7 +1333,7 @@ export function exhaustedRetryError(lastError: any, maxRetries?: number, ctx?: E
   // 429 only when EVERY candidate is unavailable until a known time (or the
   // caller gave us no per-attempt classes to aggregate — the legacy shape).
   if (attempts.length === 0 || everyAttempt(UNAVAILABLE_UNTIL_KNOWN_TIME)) {
-    const paused = getPausedKeysSummary();
+    const paused = getPausedKeysSummary(Date.now(), { reason: 'rate_limit' });
     const retryAtMs = paused.soonestResumeAtMs ?? getSoonestCooldownExpiry() ?? undefined;
     const message = formatPausedKeysMessage(paused.pausedKeyCount, retryAtMs, {
       timedOut: ctx?.timedOut,
@@ -1439,6 +1457,20 @@ export function routingExhaustionBody(routeErr: any): ExhaustionBody {
   const message: string = routeErr?.message ?? 'No model available to route this request';
   const classes = diag.map(classifyRoutingDiagLine);
 
+  // Reasons come from the considered routes, not all keys in the database:
+  // an unrelated provider's network bench must not relabel a pinned 429.
+  const reasons: CooldownReason[] = diag.flatMap(line => {
+    const keyReasons = line.match(/key\(s\) — (.*)$/)?.[1] ?? '';
+    return [...keyReasons.matchAll(/(?:^|, )cooldown-(network|tool_call|upstream|unknown):\d+/g)]
+      .map(match => match[1] as CooldownReason);
+  });
+  if (reasons.length > 0) {
+    if (diag.some(line => /(?:— |, )(?:cooldown|rpm\/rpd-limit|tpm\/tpd-limit|provider-[\w-]+cap):\d+/.test(line))) {
+      reasons.push('rate_limit');
+    }
+    return cooldownFailure(reasons, getSoonestCooldownExpiry() ?? undefined);
+  }
+
   // Only an all-APINex check-in bench may receive this actionable code.
   // Mixed routes (including real RPM limits) keep the normal exhaustion verdict.
   if (diag.length > 0 && diag.every(line =>
@@ -1531,7 +1563,7 @@ export function routingExhaustionBody(routeErr: any): ExhaustionBody {
   }
 
   if (classes.some(c => c === 'time_bound') && classes.every(c => c !== 'other')) {
-    const paused = getPausedKeysSummary();
+    const paused = getPausedKeysSummary(Date.now(), { reason: 'rate_limit' });
     const retryAtMs = paused.soonestResumeAtMs ?? getSoonestCooldownExpiry() ?? undefined;
     const prefix = classes.includes('no_vision')
       ? 'All vision-capable models are rate-limited:'
@@ -2104,7 +2136,7 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
           && typeof errStr === 'string' && errStr.includes('in-band provider error')
           && Date.now() - attemptStartedAt >= budgetMs * HEDGE_BENCH_MIN_SILENT_FRACTION
         ) {
-          setCooldown(route.platform, route.modelId, route.keyId, TRUNCATION_BENCH_MS, 'heuristic');
+          setCooldown(route.platform, route.modelId, route.keyId, TRUNCATION_BENCH_MS, 'heuristic', cooldownReasonForError(err));
           console.warn(`[FallbackLoop] ${route.platform}/${route.modelId}: in-band provider error after ${((Date.now() - attemptStartedAt) / 1000).toFixed(1)}s silent — benching the route ${Math.round(TRUNCATION_BENCH_MS / 1000)}s (#1218 Gap 3)`);
         }
         const errorClass = classifyAttemptError(err);

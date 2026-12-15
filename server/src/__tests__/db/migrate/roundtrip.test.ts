@@ -179,6 +179,7 @@ describe('migration round trip', () => {
         CHAIN_KEYWORD_RULES_FILENAME,
         MODEL_EGRESS_FILENAME,
         PLAYGROUND_ATTACHMENTS_FILENAME,
+        '20261215_000001_cooldown_failure_reason.ts',
       ]);
     } finally {
       db.close();
