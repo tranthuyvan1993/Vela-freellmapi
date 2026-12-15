@@ -8,7 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 
 const require = createRequire(import.meta.url);
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-export const OUTPUT_TOKENS = 4096;
+export const OUTPUT_TOKENS = 8192;
 export const MAX_CONTEXT = 131072;
 export const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -182,6 +182,7 @@ export function claudeEnvironment(config, key, window, environment = process.env
     ANTHROPIC_MODEL: 'auto', ANTHROPIC_DEFAULT_OPUS_MODEL: 'auto',
     ANTHROPIC_DEFAULT_SONNET_MODEL: 'auto', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'auto',
     CLAUDE_CONFIG_DIR: path.join(config.state, 'claude'),
+    CLAUDE_CODE_SAFE_MODE: '0',
     CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1', CLAUDE_CODE_AUTO_MODE_SERVER: '0',
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(OUTPUT_TOKENS),
     CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(window), CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window),

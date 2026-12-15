@@ -20,9 +20,17 @@ Fork giữ bản vá phân loại cooldown: lỗi DNS/tool từng bị báo thà
 
 ## Couldn't write file
 
-Nếu thiếu `content`, đó là tham số Write, không phải quyền file. Đã thấy ba lượt thiếu content và chạm output 4096; chưa có raw upstream để xác định tầng làm mất tham số.
+Đối chiếu transcript ngày 15/12: bài HTML cũ có 4 lượt Write thiếu `content`, bài MVP mới có 2 lượt; các lượt đều ghi nhận output 4096. Claude Code báo `InputValidationError`, không phải lỗi quyền ghi file. Chưa có raw upstream để kết luận chính xác tầng nào làm mất `content`; việc chạm giới hạn output là bằng chứng liên quan, không đủ để quy hết lỗi cho model.
 
-Dừng lượt đang lặp, yêu cầu Write khung ngắn đủ `file_path` và `content`, rồi Edit từng phần. Prompt mới dừng nếu retry vẫn lỗi. Smoke test Write → Edit HTML nhỏ đã đạt.
+Cách xử lý trước chỉ là prompt Write khung ngắn rồi Edit, nên vẫn tái diễn. Lỗ hổng trong gateway: kiểm tra schema vốn tắt mặc định, JSON lỗi có thể bị bỏ hoặc đổi thành `{}`, và gửi lời dẫn quá sớm khiến không còn chuyển sang model khác được.
+
+Bản sửa chung tại `server/src/lib/anthropic-tool-integrity.ts` và `server/src/routes/anthropic.ts`:
+- Luôn kiểm tra JSON dạng object, tên tool, trường bắt buộc và schema khả dụng cho API Anthropic; không phụ thuộc cài đặt từng project/session.
+- Nếu phản hồi có tool call bị cắt (`finish_reason=length`), thiếu tham số hoặc sai schema, từ chối cả lượt trước khi gửi tool. Không tự điền `content` rỗng hay bỏ riêng một lệnh lỗi.
+- Giữ nội dung lượt có tools đến khi kiểm tra xong; vẫn gửi ping giữ kết nối. Thử model tiếp theo; hết lựa chọn thì báo lỗi tool rõ ràng thay vì quota 429. Nếu SSE đã mở, lỗi cuối được gửi trong sự kiện error.
+- Launcher dùng output 8192, vẫn yêu cầu chia nhỏ Write/Edit. Đây là giảm nguy cơ cắt phản hồi, không tăng quota provider.
+
+Sau cập nhật mã cần build và khởi động lại gateway đang dùng; sau đó `/exit` và mở `freellm` mới để nhận output 8192. Không cần sửa từng project, reset key/database hoặc cài lại skill. Các kiểm chứng được ghi trong [validation](validation.vi.md). Model vẫn có thể trả lời sai hoặc provider có thể hết quota; bản vá ngăn lỗi tham số này bị chuyển thành lệnh ghi file hỏng cho client.
 
 ## Autocompact is thrashing
 
@@ -33,6 +41,16 @@ Hai biến đúng: `CLAUDE_CODE_MAX_CONTEXT_TOKENS` và `CLAUDE_CODE_AUTO_COMPAC
 ## Windows thiếu Bash hoặc script bị chặn
 
 Cài Git for Windows, mở Terminal mới, chạy lại bộ cài. Nếu chính sách tổ chức chặn script dù ExecutionPolicy chỉ áp dụng cho tiến trình, dùng phương thức được quản trị viên cho phép.
+
+## Skill không xuất hiện trong /skills
+
+- Triệu chứng/tái hiện: mở `freellm` bản cũ thấy banner Safe mode; copy `SKILL.md` vẫn không nạp được. Chỉ bỏ safe mode thì skill trong project vẫn có thể vắng mặt.
+- Kiểm tra: `rg -n 'safe-mode|setting-sources|--tools' scripts/freellm.mjs`; mở `/skills` trong một project thử có `.claude/skills/<ten>/SKILL.md`, đồng thời có một skill trong profile FreeLL.
+- Nguyên nhân: launcher ép `--safe-mode`, chỉ bật công cụ Read/Edit/Write/Bash và chỉ nạp settings nguồn `user`. Trên Claude Code 2.1.345, nguồn `user` cũng loại skill của project khỏi danh sách.
+- Sửa: bỏ cờ safe mode, đặt `CLAUDE_CODE_SAFE_MODE=0` để không kế thừa trạng thái debug từ shell, thêm `Skill` vào công cụ và system prompt, đổi nguồn thành `user,project`. Vẫn giữ gateway local, quyền manual và `--strict-mcp-config`.
+- File: `scripts/freellm.mjs`, `scripts/team/core.mjs`; kiểm thử env trong `scripts/team/core.test.mjs`. Hai HTML được tạo lại từ `scripts/team/build-guides.mjs`.
+- Kiểm chứng: menu `/skills` của Claude Code thật hiển thị cả skill user và project trong lượt thử; không có banner Safe mode; 8 test team đạt. Chỉ kiểm tra discovery, chưa gọi model thực thi skill. Skill/project thử đã xóa; bằng chứng local ở `.local-run/skills-discovery-check.json`.
+- Áp dụng: `/exit` rồi chạy lại `freellm` để tạo phiên mới; không cần cài lại dependencies hoặc restart gateway. Chỉ `/clear` trong phiên cũ không cập nhật launcher. Skill dùng chung nằm tại `<repo>/.freellm/claude/skills`, skill của project ở `<project>/.claude/skills`.
 
 ## Dữ liệu và file liên quan
 

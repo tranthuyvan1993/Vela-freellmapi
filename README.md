@@ -53,6 +53,6 @@ Thêm key: `freellm --dashboard`. Kiểm tra kết nối: `freellm --check`. Kh�
 - [Bài Python](examples/prime/README.md) — tùy chọn, cần Python 3.
 - [Xử lý lỗi](docs/local-debug.vi.md) · [Chia sẻ repo](docs/share.vi.md) · [Kiểm chứng](docs/validation.vi.md).
 
-Mặc định auto, manual, context tối đa 131072 và output 4096 token. Quota phụ thuộc provider; không cam kết miễn phí vô hạn. `freellm` là tiện ích của bản team.
+Mặc định auto, manual, context tối đa 131072 và output 8192 token. Gateway kiểm tra tham số công cụ trước khi chuyển cho Claude Code. Quota phụ thuộc provider; không cam kết miễn phí vô hạn. `freellm` là tiện ích của bản team.
 
 Dựa trên [tashfeenahmed/freellmapi](https://github.com/tashfeenahmed/freellmapi), giữ [MIT License](LICENSE) và [README gốc](README.upstream.md). Windows cần CI/smoke test native trước khi coi là đã kiểm chứng đầy đủ.

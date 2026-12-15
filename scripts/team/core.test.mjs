@@ -61,12 +61,15 @@ test('Claude receives only local model credentials, keeping unrelated shell sett
     PATH:'/bin',ANTHROPIC_API_KEY:'old',ANTHROPIC_AUTH_TOKEN:'old',OPENAI_API_KEY:'old',
     AZURE_OPENAI_API_KEY:'old',AZURE_OPENAI_ENDPOINT:'https://old.example',CLAUDE_CODE_OAUTH_TOKEN:'old',
     CLAUDE_CODE_USE_BEDROCK:'1',CLAUDE_CODE_USE_VERTEX:'1',CLAUDE_CODE_USE_FOUNDRY:'1',DISABLE_AUTO_COMPACT:'1',
+    CLAUDE_CODE_SAFE_MODE:'1',CLAUDE_CONFIG_DIR:'/old/profile',
   });
   assert.equal(env.ANTHROPIC_AUTH_TOKEN,'test-local-token');
   assert.equal(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS,'131072');
   assert.equal(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW,'131072');
-  assert.equal(env.CLAUDE_CODE_MAX_OUTPUT_TOKENS,'4096');
+  assert.equal(env.CLAUDE_CODE_MAX_OUTPUT_TOKENS,'8192');
   assert.equal(env.DISABLE_AUTO_COMPACT,'1');
+  assert.equal(env.CLAUDE_CODE_SAFE_MODE,'0');
+  assert.equal(env.CLAUDE_CONFIG_DIR,path.join('/test/state','claude'));
   assert.equal(env.PATH,'/bin');
   for(const key of ['OPENAI_API_KEY','AZURE_OPENAI_API_KEY','AZURE_OPENAI_ENDPOINT','ANTHROPIC_API_KEY','CLAUDE_CODE_OAUTH_TOKEN','CLAUDE_CODE_USE_BEDROCK']) assert.equal(env[key],undefined);
 });

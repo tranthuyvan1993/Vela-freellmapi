@@ -10,7 +10,7 @@ Chọn cách này vì giữ được bản vá đã thử, giảm lệch cấu h
 
 - Giữ `freellmapi/` làm thư mục duy nhất. Gom bài Python vào `examples/prime`; lưu bài web/lịch sử cũ trong vùng archive local để giữ nguyên kết quả thực hành.
 - `setup-macos.command`, `setup-windows.ps1`: kiểm tra Git/Node/npm, cài dependencies, tạo cấu hình riêng khi chưa có, build, chuẩn bị Claude Code, cài lệnh `freellm`, mở dashboard.
-- `freellm`: tự kiểm tra/bật gateway, dùng key local và profile Claude riêng; model auto, manual, output 4096, context tối đa 131072 trong khả năng catalog; chia nhỏ Write/Edit.
+- `freellm`: tự kiểm tra/bật gateway, dùng key local và profile Claude riêng; model auto, manual, output 8192, context tối đa 131072 trong khả năng catalog; chia nhỏ Write/Edit. Gateway kiểm tra tool call trước khi gửi cho Claude Code.
 - Mỗi máy tự có tài khoản/key/database. Không đóng gói credential, session, dependency hoặc binary đã cài của máy tác giả.
 - README ngắn, hai HTML offline, hướng dẫn push lên repository riêng. Người dùng tự push; không xuất bản trong công việc này.
 

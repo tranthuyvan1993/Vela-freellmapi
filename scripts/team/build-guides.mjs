@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT } from './core.mjs';
+import { ROOT, OUTPUT_TOKENS } from './core.mjs';
 
 const css = `
 :root{color-scheme:light;--ink:#182e38;--muted:#536a73;--line:#dbe5e5;--teal:#08685d;--paper:#f5f8f7;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
@@ -87,8 +87,8 @@ for (const windows of [false, true]) {
 <p id="copy-status" class="status" role="status" aria-live="polite"></p>
 <section class="faq"><h2>Nếu gặp vướng mắc</h2>
 <details><summary>Terminal không tìm thấy freellm</summary><p>Mở Terminal mới sau khi cài. Nếu đã chuyển thư mục repo, chạy lại bộ cài. Có thể kiểm tra trong repo bằng <code>node scripts/freellm.mjs --check</code>.</p></details>
-<details><summary>429, lỗi mạng hoặc không ghi được file</summary><p><strong>429:</strong> chờ quota/reset hoặc thêm provider. <strong>DNS/503:</strong> kiểm tra mạng, proxy và provider. <strong>Write thiếu content:</strong> dừng lượt lặp, yêu cầu tạo khung nhỏ rồi bổ sung bằng Edit. Các lỗi này có cách xử lý khác nhau.</p></details>
-<details><summary>Thông tin cần biết</summary><p>Đây là bản team dựa trên FreeLLMAPI; <code>freellm</code> là lệnh thêm của bản này. Model auto không đồng nghĩa model Claude; hạn mức do provider quyết định. Mặc định quyền manual, profile riêng, safe mode, context tối đa 131072 và output 4096 token. Không chia sẻ <code>.env</code>, database hoặc thư mục trạng thái.</p><p>${windows?'Bộ cài Windows đã được chuẩn bị; cần CI hoặc một lượt thử trên Windows thật để xác nhận native.':'Luồng macOS được kiểm tra trong buổi đóng gói; model/provider có thể thay đổi khả dụng theo thời điểm.'}</p></details>
+<details><summary>429, lỗi mạng hoặc không ghi được file</summary><p><strong>429:</strong> chờ quota/reset hoặc thêm provider. <strong>DNS/503:</strong> kiểm tra mạng, proxy và provider. <strong>502/tool:</strong> model trả tham số lỗi hoặc bị cắt; gateway sẽ thử model dự phòng. Nếu vẫn lỗi, yêu cầu tạo khung nhỏ rồi bổ sung bằng Edit. Sau cập nhật launcher, thoát bằng <code>/exit</code> rồi mở lại <code>freellm</code>.</p></details>
+<details><summary>Thông tin cần biết</summary><p>Đây là bản team dựa trên FreeLLMAPI; <code>freellm</code> là lệnh thêm của bản này. Model auto không đồng nghĩa model Claude; hạn mức do provider quyết định. Mặc định quyền manual, profile riêng, nạp skill (safe mode đã tắt), context tối đa 131072 và output ${OUTPUT_TOKENS} token. Dùng <code>/skills</code> để xem các skill đã cài. Không chia sẻ <code>.env</code>, database hoặc thư mục trạng thái.</p><p>${windows?'Bộ cài Windows đã được chuẩn bị; cần CI hoặc một lượt thử trên Windows thật để xác nhận native.':'Luồng macOS được kiểm tra trong buổi đóng gói; model/provider có thể thay đổi khả dụng theo thời điểm.'}</p></details>
 </section></main><footer>Dựa trên <a href="https://github.com/tashfeenahmed/freellmapi">FreeLLMAPI của Tashfeen Ahmed</a> · MIT License · Hướng dẫn hoạt động offline; các link tải cần Internet.</footer>
 </div><script>${script}</script></body></html>
 `;

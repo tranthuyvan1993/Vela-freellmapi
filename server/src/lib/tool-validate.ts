@@ -8,8 +8,7 @@ import { getSetting } from '../db/index.js';
 // lib/tool-args.ts repairs what it can prove is repairable, and deliberately
 // invents nothing. What it cannot do is say "this is still wrong" — so a call
 // that violates its schema flows on unchallenged, and the Anthropic surface
-// turns it into `input: {}` (routes/anthropic.ts parseToolInput does
-// `try { JSON.parse } catch { return {} }`). The client then gets a tool_use
+// used to turn it into `input: {}`. The client then got a tool_use
 // block with no arguments and no explanation, which reads to an agent as the
 // model having chosen to call the tool with nothing.
 //
@@ -18,7 +17,10 @@ import { getSetting } from '../db/index.js';
 // one the loop already has for a dead turn: throw before anything is committed
 // and let failover try the next candidate.
 //
-// OFF by default. A false positive here costs a failover hop, and schemas in
+// The optional setting is OFF by default on OpenAI/Responses surfaces.
+// Anthropic always checks integrity via anthropic-tool-integrity.ts, because
+// these executable calls must be checked before handing them to Claude Code.
+// A false positive here costs a failover hop, and schemas in
 // the wild are strange enough that the honest default is to look before
 // leaping — enable it, watch the trail, then decide.
 

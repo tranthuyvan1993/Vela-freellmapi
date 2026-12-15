@@ -18,7 +18,7 @@ import { checkVisionCapacity } from '../lib/vision-gate.js';
 import { routeOutputBudget } from '../lib/output-cap.js';
 import { resolveTaskType } from '../lib/task-type.js';
 import { repairToolArguments, toolSchemaMap } from '../lib/tool-args.js';
-import { invalidToolArgumentsError, invalidToolCallReasons, isToolArgumentValidationEnabled } from '../lib/tool-validate.js';
+import { assertAnthropicToolIntegrity } from '../lib/anthropic-tool-integrity.js';
 import { rescueInlineToolCalls, startsWithDialectMarker, couldBecomeDialectMarker, containsDialectMarker, startsWithJsonToolCallShape, couldBecomeJsonToolCallShape, indexOfDialectMarker, partialDialectMarkerTail } from '../lib/tool-call-rescue.js';
 import { ToolCallAccumulator, type ToolCallAcc } from '../lib/tool-call-accumulator.js';
 import { sanitizeProviderErrorMessage } from '../lib/error-redaction.js';
@@ -538,14 +538,16 @@ const MODEL_CREATED_AT = '2026-01-01T00:00:00Z';
 
 // ── Response translation: internal → Anthropic ──────────────────────────────
 function mapStopReason(finishReason: string | null | undefined, hadToolCalls: boolean): AnthropicStopReason {
-  if (hadToolCalls || finishReason === 'tool_calls') return 'tool_use';
   if (finishReason === 'length') return 'max_tokens';
+  if (hadToolCalls || finishReason === 'tool_calls') return 'tool_use';
   if (finishReason === 'stop' || finishReason === 'content_filter' || finishReason == null) return 'end_turn';
   return 'end_turn';
 }
 
 function parseToolInput(raw: string): unknown {
-  try { return JSON.parse(raw); } catch { return {}; }
+  // Every response path checks integrity first. Do not hide future regressions
+  // by manufacturing an empty input that the client will try to execute.
+  return JSON.parse(raw);
 }
 
 function toAnthropicContent(message: ChatMessage | undefined): AnthropicResponseBlock[] {
@@ -981,6 +983,7 @@ export async function handleMessages(req: Request, res: Response): Promise<void>
       const respMsg = result.choices?.[0]?.message;
       const respText = contentToString(respMsg?.content ?? '');
       let respToolCalls = respMsg?.tool_calls ?? [];
+      const upstreamFinish = result.choices?.[0]?.finish_reason;
 
       // Empty completion → fail over via the shared loop, exactly like the
       // OpenAI route; finish_reason 'length' (whole output budget spent on
@@ -1031,14 +1034,10 @@ export async function handleMessages(req: Request, res: Response): Promise<void>
             tc.function.arguments = repairToolArguments(tc.function.arguments, schemas.get(tc.function.name));
           }
         }
-        // Opt-in schema verdict on what the repair could not fix. This surface
-        // is where the silent failure was worst: parseToolInput turns
-        // unparseable arguments into `input: {}`, so the client sees a tool_use
-        // block with nothing in it and no indication anything went wrong.
-        if (isToolArgumentValidationEnabled()) {
-          const invalid = invalidToolCallReasons(respToolCalls, schemas);
-          if (invalid.length > 0) throw invalidToolArgumentsError(route.displayName, invalid);
-        }
+        assertAnthropicToolIntegrity(respToolCalls, schemas, {
+          provider: route.displayName, finishReason: upstreamFinish,
+          outputTokens: result.usage?.completion_tokens, maxTokens: clientMaxTokens,
+        });
       }
 
       const promptTokens = result.usage?.prompt_tokens ?? estimatedInputTokens;
@@ -1208,6 +1207,10 @@ async function serveFusionMessages(res: Response, params: {
           tc.function.arguments = repairToolArguments(tc.function.arguments, schemas.get(tc.function.name));
         }
       }
+      assertAnthropicToolIntegrity(toolCalls, schemas, {
+        provider: routedVia, finishReason: choice?.finish_reason,
+        outputTokens: response.usage?.completion_tokens, maxTokens: params.options.max_tokens,
+      });
     }
     const stopReason = mapStopReason(choice?.finish_reason ?? null, toolCalls.length > 0);
     const inputTokens = response.usage?.prompt_tokens ?? estimatedInputTokens;
@@ -1363,6 +1366,11 @@ async function streamCompletion(
   const toolNames = new Set((ctx.tools ?? []).map(t => t.function.name));
   const hasTools = toolNames.size > 0;
   let passthroughTail = ''; // possible start of a marker, held until the next chunk
+  // A preamble such as "I'll write the file" must not commit a tool-bearing
+  // turn before its executable payload is checked. Request-level ping events
+  // keep the connection alive while this attempt remains eligible for failover.
+  let toolsValidated = !hasTools;
+  let pendingText = '';
 
   const ensureMessageStart = () => {
     if (messageStarted) return;
@@ -1411,6 +1419,7 @@ async function streamCompletion(
 
   // Commit (if needed), open the text block (if needed), and stream `text`.
   const emitText = (text: string) => {
+    if (!toolsValidated) { pendingText += text; return; }
     ensureMessageStart();
     if (!textBlockOpen) {
       flushThinking(); // thinking block precedes the text block
@@ -1471,6 +1480,10 @@ async function streamCompletion(
       const choice = anyChunk.choices?.[0];
       if (!choice) continue;
       if (choice.finish_reason) upstreamFinish = choice.finish_reason;
+      // Real generation is activity, even though we hold the payload until
+      // validation. Do not cut a healthy tool stream with the silence hedge.
+      if (hasTools && (choice.delta?.tool_calls?.length || choice.delta?.content
+        || choice.delta?.reasoning_content || choice.delta?.reasoning)) ctx.disarmHedge();
 
       for (const tc of choice.delta?.tool_calls ?? []) {
         // #2117: relays that omit `index` or repeat the full name on every
@@ -1487,7 +1500,7 @@ async function streamCompletion(
       const reasoningDelta = choice.delta?.reasoning_content ?? choice.delta?.reasoning;
       if (typeof reasoningDelta === 'string' && reasoningDelta.length > 0) reasoningBuf += reasoningDelta;
       // #1642: long reasoning with nothing streamed yet: commit and ping.
-      if (reasoningBuf.length > 0 && !textBlockOpen && Date.now() - quietSince >= REASONING_HOLD_MAX_MS) {
+      if (!hasTools && reasoningBuf.length > 0 && !textBlockOpen && Date.now() - quietSince >= REASONING_HOLD_MAX_MS) {
         ensureMessageStart();
         writeSse(res, 'ping', { type: 'ping' });
         quietSince = Date.now();
@@ -1515,8 +1528,8 @@ async function streamCompletion(
       }
     }
 
-    // Assemble buffered tool calls: synthesize missing ids, repair args against
-    // the request schemas, drop any that still aren't valid JSON.
+    // Keep every call for integrity checking; dropping malformed JSON here
+    // would turn a partially generated Write into a falsely successful turn.
     const schemas = toolSchemaMap(ctx.tools);
     let synthetic = 0;
     const completedCalls: Array<{ id: string; name: string; arguments: string; thought_signature?: string }> = toolAcc.entries()
@@ -1525,8 +1538,7 @@ async function streamCompletion(
         name: acc.name,
         arguments: repairToolArguments(acc.args || '{}', schemas.get(acc.name)),
         ...(thoughtSignatures.has(acc) ? { thought_signature: thoughtSignatures.get(acc) } : {}),
-      }))
-      .filter(c => { try { JSON.parse(c.arguments); return c.name.length > 0; } catch { return false; } });
+      }));
 
     if (passthroughTail.length > 0) { emitText(passthroughTail); passthroughTail = ''; }
 
@@ -1538,17 +1550,15 @@ async function streamCompletion(
       const rescue = (hasTools && (dialectMode === 'dialect' || containsDialectMarker(heldText)))
         ? rescueInlineToolCalls(heldText, toolNames)
         : { detected: false as const, calls: null, cleanText: heldText };
-      // After prose was streamed there is no failing over: an unparseable
-      // block is sent as the text it was, as before #2117.
-      if (rescue.detected && !rescue.calls && !textBlockOpen) {
+      // Preserve ambiguous examples embedded in prose as text. An answer
+      // opening with a broken tool dialect still fails over before emission.
+      if (rescue.detected && !rescue.calls && !textBlockOpen && pendingText.length === 0) {
         throw new Error(`unparseable inline tool-call dialect from ${route.displayName}: ${heldText.slice(0, 120)}`);
       }
       if (rescue.detected && rescue.calls) {
         if (rescue.cleanText.length > 0) emitText(rescue.cleanText);
         for (const c of rescue.calls) {
           const repaired = repairToolArguments(c.arguments, schemas.get(c.name));
-          if (c.name.length === 0) continue;
-          try { JSON.parse(repaired); } catch { continue; }
           completedCalls.push({ id: `toolu_${crypto.randomBytes(8).toString('hex')}_rescued_${++synthetic}`, name: c.name, arguments: repaired });
         }
         console.log(`[Anthropic] Rescued ${rescue.calls.length} inline tool call(s) from ${route.displayName} into tool_use`);
@@ -1558,20 +1568,13 @@ async function streamCompletion(
       heldText = '';
     }
 
-    // Opt-in schema verdict, same rule as the non-streaming surface above and
-    // as /chat/completions: this is the surface the silent failure hurt most,
-    // and Claude Code streams. Placed after the dialect rescue so a rescued
-    // call is judged too, and gated on `!textBlockOpen`: once text has gone
-    // out there is no failing over, and tearing the SSE stream down would be
-    // worse for the client than a tool_use the schema dislikes. A #1642 early
-    // commit sent only pings, so a bad call there ends in the catch's error event.
-    if (isToolArgumentValidationEnabled() && !textBlockOpen && completedCalls.length > 0) {
-      const invalid = invalidToolCallReasons(
-        completedCalls.map(c => ({ function: { name: c.name, arguments: c.arguments } })),
-        schemas,
-      );
-      if (invalid.length > 0) throw invalidToolArgumentsError(route.displayName, invalid);
-    }
+    assertAnthropicToolIntegrity(
+      completedCalls.map(c => ({ function: { name: c.name, arguments: c.arguments } })),
+      schemas, { provider: route.displayName, finishReason: upstreamFinish,
+        outputTokens: upstreamUsage?.completion_tokens, maxTokens: ctx.clientMaxTokens },
+    );
+    toolsValidated = true;
+    if (pendingText.length > 0) { emitText(pendingText); pendingText = ''; }
 
     // Nothing usable came out — fail over (normally message_start was never sent,
     // so the client never saw this attempt; after a #1642 early commit the
@@ -1666,7 +1669,9 @@ async function streamCompletion(
     if (messageStarted) {
       // Real payload already reached the client — finish the SSE response
       // honestly instead of leaving Claude Code hanging, and stop the retry loop.
-      writeSse(res, 'error', { type: 'error', error: { type: 'api_error', message: `Provider error (${route.displayName}): stream interrupted` } });
+      const detail = err?.toolCallIntegrityFailure
+        ? sanitizeProviderErrorMessage(err.message) : 'stream interrupted';
+      writeSse(res, 'error', { type: 'error', error: { type: 'api_error', message: `Provider error (${route.displayName}): ${detail}` } });
       try { res.end(); } catch { /* socket gone */ }
       logRequest(route.platform, route.modelId, route.keyId, 'error', ctx.estimatedInputTokens, outputChars, Date.now() - ctx.start, sanitizeProviderErrorMessage(err.message), null, ctx.pinnedModelId, null, 'http', failureAttributionFor(err));
       throw new StreamAlreadyStarted();
