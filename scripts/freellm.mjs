@@ -1,6 +1,4 @@
 #!/usr/bin/env node
-import fs from 'node:fs';
-import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { configuration, ensureGateway, gatewayCatalog, gatewayKey, contextWindow,
   findClaude, gitBash, claudeEnvironment, privateDirectory, openUrl, OUTPUT_TOKENS } from './team/core.mjs';
@@ -38,14 +36,19 @@ async function main() {
   const config = configuration();
   await ensureGateway(config);
   if (args.length === 1 && args[0] === '--dashboard') { openUrl(config.url); console.log(`Dashboard: ${config.url}`); return; }
-  const window = contextWindow(await gatewayCatalog(config));
+  const catalog = await gatewayCatalog(config);
   const claude = findClaude();
   if (args.length === 1 && args[0] === '--check') {
+    let window = null;
+    let nextStep = null;
+    try { window = contextWindow(catalog); }
+    catch { nextStep = 'Mo freellm --dashboard, tao tai khoan va them provider/model ho tro tools/context >=100000.'; }
     console.log(JSON.stringify({ gateway: config.url, gateway_check: 'ok', project: process.cwd(),
       model: 'auto', permission_mode: 'manual', context_tokens: window, max_output_tokens: OUTPUT_TOKENS,
-      claude_installed: Boolean(claude) }, null, 2));
+      routing_ready: window !== null, next_step: nextStep, claude_installed: Boolean(claude) }, null, 2));
     return;
   }
+  const window = contextWindow(catalog);
   if (!claude) throw new Error('Chua tim thay Claude Code. Chay lai bo cai.');
   const help = spawnSync(claude, ['--help'], { encoding: 'utf8', windowsHide: true });
   if (help.status !== 0 || !help.stdout?.includes('--safe-mode') || !help.stdout?.includes('manual')) {

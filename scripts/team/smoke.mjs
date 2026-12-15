@@ -31,6 +31,11 @@ try {
     assert.equal(check.gateway, `http://127.0.0.1:${port}`);
     assert.equal(check.model, 'auto');
     assert.equal(check.max_output_tokens, 4096);
+    assert.equal(typeof check.routing_ready, 'boolean');
+    if (!check.routing_ready) {
+      assert.equal(check.context_tokens, null);
+      assert.match(check.next_step, /dashboard/);
+    }
     const currentPid = JSON.parse(fs.readFileSync(path.join(ROOT, '.freellm/gateway.json'), 'utf8')).pid;
     if (attempt === 0) pid = currentPid;
     else assert.equal(currentPid, pid, 'second launch must reuse gateway');

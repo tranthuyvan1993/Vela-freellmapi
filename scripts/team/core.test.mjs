@@ -90,7 +90,7 @@ test('installed wrapper handles spaces, shell metacharacters and arguments witho
 
 test('Node/npm versions match upstream supported engines', () => {
   for(const version of ['v20.18.0','22.0.0','24.19.0']) checkVersions(version,'10.0.0');
-  for(const version of ['18.0.0','20.17.0','25.0.0','bad']) assert.throws(()=>checkVersions(version,'10.0.0'));
+  for(const version of ['18.0.0','20.17.0','20.bad.0','25.0.0','bad']) assert.throws(()=>checkVersions(version,'10.0.0'));
   assert.throws(()=>checkVersions('24.0.0','9.9.0'));
 });
 

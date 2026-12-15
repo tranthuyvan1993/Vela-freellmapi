@@ -8,6 +8,8 @@ Mở Terminal mới sau khi chạy bộ cài. Có thể kiểm tra từ repo b�
 
 Chạy `freellm --check`, xem `.freellm/gateway.log`. Kiểm tra cổng trong `.env` và bản gateway đang chạy. Không reset key/database để chữa lỗi cổng; bộ cài không tự dừng dịch vụ khác.
 
+Bản clone sạch chưa thêm provider có thể báo `gateway_check: ok` nhưng `routing_ready: false`. Đây là bước onboarding: mở dashboard, tạo tài khoản/thêm key, rồi kiểm tra lại. Không tăng context giả để bỏ qua bước này. Lỗi này được phát hiện bằng smoke test clone sạch; sửa `scripts/freellm.mjs` để báo hai trạng thái riêng. Mở phiên/lệnh mới để nhận thay đổi, không cần reset dữ liệu.
+
 ## 429, 502 và 503
 
 - **429:** chờ Retry-After, giảm lượng yêu cầu hoặc thêm provider còn quota.

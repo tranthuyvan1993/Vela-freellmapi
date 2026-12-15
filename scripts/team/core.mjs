@@ -14,7 +14,7 @@ export const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export function checkVersions(nodeVersion, npmVersion) {
   const [major, minor] = nodeVersion.replace(/^v/, '').split('.').map(Number);
-  if (!Number.isFinite(major) || major < 20 || major >= 25 || (major === 20 && minor < 18)) {
+  if (!Number.isFinite(major) || !Number.isFinite(minor) || major < 20 || major >= 25 || (major === 20 && minor < 18)) {
     throw new Error('Can Node.js >=20.18 va <25. Cai Node 24: https://nodejs.org/en/download');
   }
   if (Number(npmVersion.split('.')[0]) < 10 || !/^\d+\./.test(npmVersion)) {
